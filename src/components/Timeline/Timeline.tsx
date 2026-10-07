@@ -1,444 +1,543 @@
 "use client";
 
-import { LANE_COLORS, COUNT_COLORS } from "@/constants/lanes";
+import { useEffect, useRef, useState } from "react";
+import { EmptyState } from "@/components/EmptyState";
+import { FilePickButton } from "@/components/FilePickButton";
+import {
+  BEATS_PER_MEASURE,
+  LANE_COLORS,
+  LANE_COUNT,
+  LANE_GUTTER_WIDTH,
+  LANE_LABELS,
+  ZOOM_LEVELS,
+} from "@/constants/lanes";
+import { useElementSize } from "@/hooks/useElementSize";
+import { setupCanvas } from "@/lib/canvas";
+import {
+  formatMeasureBeat,
+  getGridInterval,
+  quantizeTime,
+} from "@/lib/noteUtils";
 import { useEditorStore } from "@/store/editorStore";
-import { quantizeTime } from "@/lib/noteUtils";
-import { useEffect, useRef, useState, useCallback } from "react";
+import { clampScroll, drawNote } from "./drawNote";
+import { MeasureRuler } from "./MeasureRuler";
+import { OverviewBar } from "./OverviewBar";
 
-interface TimelineProps {
-  onNoteClick: (index: number) => void;
+interface Hover {
+  x: number;
+  y: number;
+  time: number;
+  lane: number;
+  noteIndex: number | null;
 }
 
-export const Timeline = ({ onNoteClick }: TimelineProps) => {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const playheadCanvasRef = useRef<HTMLCanvasElement>(null);
-  const cursorCanvasRef = useRef<HTMLCanvasElement>(null);
+// トラックパッドのピンチでズームが飛びすぎないように
+const ZOOM_WHEEL_THRESHOLD = 50;
+// deltaMode が行単位（Firefox のマウスホイール等）のときの 1 行あたりの px
+const WHEEL_LINE_HEIGHT = 40;
+
+export const Timeline = () => {
+  const rootRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const {
-    song,
-    currentTime,
-    zoomLevel,
-    scrollX,
-    quantize,
-    selectedNoteIndex,
-    currentLane,
-    currentCount,
-    addNote,
-    deleteNote,
-    setScroll,
-  } = useEditorStore();
+  const gridCanvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const zoomAnchoredRef = useRef(false);
+  const prevZoomRef = useRef<number | null>(null);
 
-  const [isDragging, setIsDragging] = useState(false);
+  const { width, height } = useElementSize(containerRef);
+
+  const song = useEditorStore((s) => s.song);
+  const audioUrl = useEditorStore((s) => s.audioUrl);
+  const currentTime = useEditorStore((s) => s.currentTime);
+  const zoomLevel = useEditorStore((s) => s.zoomLevel);
+  const scrollX = useEditorStore((s) => s.scrollX);
+  const quantize = useEditorStore((s) => s.quantize);
+  const selectedNoteIndex = useEditorStore((s) => s.selectedNoteIndex);
+  const currentCount = useEditorStore((s) => s.currentCount);
+  const { addNote, deleteNote, setSelectedNoteIndex } =
+    useEditorStore.getState();
+
+  const [hover, setHover] = useState<Hover | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
-  const [cursorPos, setCursorPos] = useState({ x: 0, y: 0 });
 
-  // Canvas サイズ調整
+  const hasSong = song.duration > 0;
+  const laneHeight = height / LANE_COUNT;
+  const noteRadius = Math.max(7, Math.min(12, laneHeight * 0.28));
+
+  // グリッド + ノーツ
   useEffect(() => {
-    const updateSize = () => {
-      if (containerRef.current) {
-        setDimensions({
-          width: containerRef.current.clientWidth,
-          height: containerRef.current.clientHeight,
-        });
-      }
-    };
-
-    updateSize();
-    window.addEventListener("resize", updateSize);
-    return () => window.removeEventListener("resize", updateSize);
-  }, []);
-
-  // 描画関数をメモ化
-  const drawTimeline = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    const ctx = canvas.getContext("2d");
+    const canvas = gridCanvasRef.current;
+    if (!canvas || width === 0 || height === 0) return;
+    const ctx = setupCanvas(canvas, width, height);
     if (!ctx) return;
 
-    // Clear
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.clearRect(0, 0, width, height);
+    const toX = (t: number) => (t - scrollX) * zoomLevel;
 
-    const laneHeight = canvas.height / 8;
+    for (let i = 0; i < LANE_COUNT; i++) {
+      if (i % 2 === 1) {
+        ctx.fillStyle = "rgba(255,255,255,0.02)";
+        ctx.fillRect(0, i * laneHeight, width, laneHeight);
+      }
+    }
+
+    if (!hasSong) return;
+
+    const endX = toX(song.duration);
+    if (endX < width) {
+      ctx.fillStyle = "rgba(0,0,0,0.45)";
+      ctx.fillRect(endX, 0, width - endX, height);
+    }
+
     const secondsPerBeat = 60 / song.bpm;
-    const secondsPerMeasure = secondsPerBeat * 4; // 4/4拍子
-    
-    // クオンタイズグリッドの間隔を計算
-    let gridInterval: number;
-    if (typeof quantize === "string" && quantize.endsWith("T")) {
-      // 三連符の場合
-      const baseValue = Number.parseInt(quantize);
-      gridInterval = (secondsPerBeat / (baseValue / 4)) / 3;
-    } else {
-      // 通常の音符
-      const numericQuantize = quantize as number;
-      gridInterval = secondsPerBeat / (numericQuantize / 4);
-    }
+    const secondsPerMeasure = secondsPerBeat * BEATS_PER_MEASURE;
+    const gridInterval = getGridInterval(song.bpm, quantize);
+    const startTime = Math.max(0, scrollX);
+    const endTime = Math.min(song.duration, scrollX + width / zoomLevel);
 
-    // 1. クオンタイズグリッド（表示範囲のみ）
-    const startTime = Math.max(0, scrollX - 1);
-    const endTime = Math.min(song.duration, scrollX + dimensions.width / zoomLevel + 1);
-    
-    // Path API で一括描画（パフォーマンス改善）
-    // 線の種類ごとに分けて描画（色が異なるため）
-    
-    // 1. クオンタイズグリッド（薄い線）
-    ctx.strokeStyle = "#303030";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let time = Math.floor(startTime / gridInterval) * gridInterval; time < endTime; time += gridInterval) {
-      const x = (time - scrollX) * zoomLevel;
-      if (x < -10 || x > canvas.width + 10) continue;
-
-      const isBar = Math.abs(time % secondsPerMeasure) < 0.001;
-      const isBeat = Math.abs(time % secondsPerBeat) < 0.001;
-
-      // 拍線と小節線はスキップ
-      if (!isBar && !isBeat) {
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, canvas.height);
-      }
-    }
-    ctx.stroke();
-
-    // 2. 拍線（濃い線） - 直接拍の位置を計算
-    ctx.strokeStyle = "#606060";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    const startBeat = Math.floor(startTime / secondsPerBeat);
-    const endBeat = Math.ceil(endTime / secondsPerBeat);
-    for (let beat = startBeat; beat <= endBeat; beat++) {
-      const time = beat * secondsPerBeat;
-      const x = (time - scrollX) * zoomLevel;
-      if (x < -10 || x > canvas.width + 10) continue;
-
-      // 小節線ではない拍線のみ描画（小節線は4拍ごと）
-      const isBar = beat % 4 === 0;
-      if (!isBar) {
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, canvas.height);
-      }
-    }
-    ctx.stroke();
-
-    // 3. 小節線（最も濃い線） - 直接小節の位置を計算
-    ctx.strokeStyle = "#707070";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    const startMeasure = Math.floor(startTime / secondsPerMeasure);
-    const endMeasure = Math.ceil(endTime / secondsPerMeasure);
-    for (let measure = startMeasure; measure <= endMeasure; measure++) {
-      const time = measure * secondsPerMeasure;
-      const x = (time - scrollX) * zoomLevel;
-      if (x < -10 || x > canvas.width + 10) continue;
-
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, canvas.height);
-    }
-    ctx.stroke();
-
-    // 2. レーンライン（一括描画）
-    ctx.strokeStyle = "#404040";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let i = 1; i < 8; i++) {
-      const y = i * laneHeight;
-      ctx.moveTo(0, y);
-      ctx.lineTo(canvas.width, y);
-    }
-    ctx.stroke();
-
-    // レーン番号
-    ctx.font = "14px monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    for (let i = 0; i < 8; i++) {
-      const y = i * laneHeight + laneHeight / 2;
-      ctx.fillStyle = LANE_COLORS[i] + "40";
-      ctx.fillRect(0, i * laneHeight, 30, laneHeight);
-      ctx.fillStyle = "#FFFFFF";
-      ctx.fillText(i.toString(), 15, y);
-    }
-
-    // 3. ノーツ（表示範囲のみ）
-    song.notes.forEach((note, index) => {
-      const x = (note.time - scrollX) * zoomLevel;
-      if (x < -20 || x > canvas.width + 20) return;
-
-      const y = note.lane * laneHeight + laneHeight / 2;
-      const isSelected = index === selectedNoteIndex;
-
-      // ノーツの背景円
-      ctx.fillStyle = COUNT_COLORS[note.count - 1];
+    const strokeVerticals = (
+      times: number[],
+      color: string,
+      lineWidth: number,
+    ) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
       ctx.beginPath();
-      ctx.arc(x, y, 12, 0, Math.PI * 2);
-      ctx.fill();
-
-      // ボーダー
-      ctx.strokeStyle = isSelected ? "#FFFFFF" : LANE_COLORS[note.lane];
-      ctx.lineWidth = isSelected ? 3 : 2;
-      ctx.beginPath();
-      ctx.arc(x, y, 12, 0, Math.PI * 2);
+      for (const t of times) {
+        const x = Math.round(toX(t)) + 0.5;
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+      }
       ctx.stroke();
+    };
 
-      // カウント数表示
-      ctx.fillStyle = note.count === 1 ? "#000000" : "#FFFFFF";
-      ctx.font = "bold 12px monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(note.count.toString(), x, y);
+    const subTimes: number[] = [];
+    if (gridInterval * zoomLevel >= 4) {
+      for (
+        let i = Math.ceil(startTime / gridInterval);
+        i * gridInterval <= endTime;
+        i++
+      ) {
+        const t = i * gridInterval;
+        const beats = t / secondsPerBeat;
+        if (Math.abs(beats - Math.round(beats)) > 1e-6) subTimes.push(t);
+      }
+    }
+    strokeVerticals(subTimes, "#1f1f23", 1);
+
+    const beatTimes: number[] = [];
+    for (
+      let b = Math.ceil(startTime / secondsPerBeat);
+      b * secondsPerBeat <= endTime;
+      b++
+    ) {
+      if (b % BEATS_PER_MEASURE !== 0) beatTimes.push(b * secondsPerBeat);
+    }
+    strokeVerticals(beatTimes, "#34343b", 1);
+
+    const measureTimes: number[] = [];
+    for (
+      let m = Math.ceil(startTime / secondsPerMeasure);
+      m * secondsPerMeasure <= endTime;
+      m++
+    ) {
+      measureTimes.push(m * secondsPerMeasure);
+    }
+    strokeVerticals(measureTimes, "#5b5b66", 1);
+
+    ctx.strokeStyle = "#27272a";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 1; i < LANE_COUNT; i++) {
+      const y = Math.round(i * laneHeight) + 0.5;
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    ctx.stroke();
+
+    song.notes.forEach((note, index) => {
+      const x = toX(note.time);
+      if (x < -noteRadius * 2 || x > width + noteRadius * 2) return;
+      const y = note.lane * laneHeight + laneHeight / 2;
+      drawNote(ctx, x, y, noteRadius, note.lane, note.count, {
+        selected: index === selectedNoteIndex,
+      });
     });
   }, [
-    song.notes,
-    song.bpm,
-    song.duration,
+    width,
+    height,
+    hasSong,
+    song,
     zoomLevel,
     scrollX,
     quantize,
     selectedNoteIndex,
-    dimensions,
+    laneHeight,
+    noteRadius,
   ]);
 
-  // 描画実行（throttleで制御）
+  // 再生ヘッド + ホバー表示
   useEffect(() => {
-    drawTimeline();
-  }, [drawTimeline]);
-
-  // 再生ヘッド描画（requestAnimationFrameで最適化）
-  useEffect(() => {
-    const canvas = playheadCanvasRef.current;
-    if (!canvas) return;
-
-    const ctx = canvas.getContext("2d");
+    const canvas = overlayCanvasRef.current;
+    if (!canvas || width === 0 || height === 0) return;
+    const ctx = setupCanvas(canvas, width, height);
     if (!ctx) return;
 
-    let lastPlayheadX = -1;
-    let animationFrameId: number;
+    ctx.clearRect(0, 0, width, height);
+    if (!hasSong) return;
 
-    const drawPlayhead = () => {
-      const playheadX = Math.round((currentTime - scrollX) * zoomLevel);
-      
-      // 位置が変わっていない場合はスキップ
-      if (playheadX === lastPlayheadX) {
-        animationFrameId = requestAnimationFrame(drawPlayhead);
-        return;
-      }
-      
-      lastPlayheadX = playheadX;
+    const toX = (t: number) => (t - scrollX) * zoomLevel;
 
-      // Clear
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (hover && isDeleting) {
+      ctx.strokeStyle = "#f87171";
+      ctx.fillStyle = "rgba(248,113,113,0.15)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(hover.x, hover.y, noteRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (hover) {
+      ctx.fillStyle = "rgba(255,255,255,0.03)";
+      ctx.fillRect(0, hover.lane * laneHeight, width, laneHeight);
 
-      // 再生ヘッド
-      if (playheadX >= 0 && playheadX <= canvas.width) {
-        ctx.strokeStyle = "#FF0000";
+      const hoveredNote =
+        hover.noteIndex !== null ? song.notes[hover.noteIndex] : null;
+      if (hoveredNote) {
+        const x = toX(hoveredNote.time);
+        const y = hoveredNote.lane * laneHeight + laneHeight / 2;
+        ctx.strokeStyle = "rgba(255,255,255,0.6)";
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.moveTo(playheadX, 0);
-        ctx.lineTo(playheadX, canvas.height);
+        ctx.arc(x, y, noteRadius + 4, 0, Math.PI * 2);
         ctx.stroke();
-
-        // 三角形
-        ctx.fillStyle = "#FF0000";
+      } else if (hover.time >= 0 && hover.time <= song.duration) {
+        const x = Math.round(toX(hover.time)) + 0.5;
+        ctx.strokeStyle = "rgba(34,211,238,0.45)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
         ctx.beginPath();
-        ctx.moveTo(playheadX, 0);
-        ctx.lineTo(playheadX - 6, 10);
-        ctx.lineTo(playheadX + 6, 10);
-        ctx.closePath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        drawNote(
+          ctx,
+          x,
+          hover.lane * laneHeight + laneHeight / 2,
+          noteRadius,
+          hover.lane,
+          currentCount,
+          { alpha: 0.45 },
+        );
+
+        const label = formatMeasureBeat(hover.time, song.bpm);
+        ctx.font = "11px ui-monospace, monospace";
+        const labelW = ctx.measureText(label).width + 10;
+        const labelX = Math.min(x + 4, width - labelW - 2);
+        ctx.fillStyle = "rgba(8,145,178,0.9)";
+        ctx.beginPath();
+        ctx.roundRect(labelX, 4, labelW, 18, 4);
         ctx.fill();
+        ctx.fillStyle = "#ecfeff";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, labelX + 5, 13);
+      }
+    }
+
+    const playX = Math.round(toX(currentTime)) + 0.5;
+    if (playX >= 0 && playX <= width) {
+      ctx.strokeStyle = "#f43f5e";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(playX, 0);
+      ctx.lineTo(playX, height);
+      ctx.stroke();
+    }
+  }, [
+    width,
+    height,
+    hasSong,
+    song,
+    currentTime,
+    scrollX,
+    zoomLevel,
+    hover,
+    isDeleting,
+    currentCount,
+    laneHeight,
+    noteRadius,
+  ]);
+
+  // 表示幅や曲の長さが変わったらスクロール範囲に収める
+  useEffect(() => {
+    if (width === 0) return;
+    const s = useEditorStore.getState();
+    const clamped = clampScroll(s.scrollX, song.duration, width, zoomLevel);
+    if (clamped !== s.scrollX) s.setScroll(clamped);
+  }, [width, song.duration, zoomLevel]);
+
+  // ボタン/キーでのズームは再生位置（見えていなければ中央）を基準にする
+  useEffect(() => {
+    const prev = prevZoomRef.current;
+    prevZoomRef.current = zoomLevel;
+    if (prev === null || prev === zoomLevel || width === 0) return;
+    if (zoomAnchoredRef.current) {
+      zoomAnchoredRef.current = false;
+      return;
+    }
+    const s = useEditorStore.getState();
+    const playX = (s.currentTime - s.scrollX) * prev;
+    const anchorX = playX >= 0 && playX <= width ? playX : width / 2;
+    const anchorTime = anchorX / prev + s.scrollX;
+    s.setScroll(
+      clampScroll(
+        anchorTime - anchorX / zoomLevel,
+        s.song.duration,
+        width,
+        zoomLevel,
+      ),
+    );
+  }, [zoomLevel, width]);
+
+  // 再生ヘッドが画面外に出たら追従する
+  useEffect(() => {
+    if (width === 0) return;
+    const s = useEditorStore.getState();
+    const playX = (currentTime - s.scrollX) * s.zoomLevel;
+    if (playX < 0 || playX > width * 0.85) {
+      s.setScroll(
+        clampScroll(
+          currentTime - (width * 0.2) / s.zoomLevel,
+          s.song.duration,
+          width,
+          s.zoomLevel,
+        ),
+      );
+    }
+  }, [currentTime, width]);
+
+  // ホイール: 横スクロール / Ctrl(⌘)+ホイール: ズーム（ルーラー・俯瞰バー上でも有効）
+  useEffect(() => {
+    const root = rootRef.current;
+    const el = containerRef.current;
+    if (!root || !el) return;
+    let zoomAccumulator = 0;
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const s = useEditorStore.getState();
+      const viewWidth = el.clientWidth;
+      const unit =
+        e.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? WHEEL_LINE_HEIGHT
+          : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+            ? viewWidth
+            : 1;
+      const deltaX = e.deltaX * unit;
+      const deltaY = e.deltaY * unit;
+
+      if (e.ctrlKey || e.metaKey) {
+        zoomAccumulator += deltaY;
+        if (Math.abs(zoomAccumulator) < ZOOM_WHEEL_THRESHOLD) return;
+        const direction = zoomAccumulator < 0 ? 1 : -1;
+        zoomAccumulator = 0;
+
+        const levels: readonly number[] = ZOOM_LEVELS;
+        const next = levels[levels.indexOf(s.zoomLevel) + direction];
+        if (next === undefined) return;
+
+        const x = e.clientX - el.getBoundingClientRect().left;
+        const anchorTime = x / s.zoomLevel + s.scrollX;
+        zoomAnchoredRef.current = true;
+        s.setZoom(next);
+        s.setScroll(
+          clampScroll(anchorTime - x / next, s.song.duration, viewWidth, next),
+        );
+        return;
       }
 
-      animationFrameId = requestAnimationFrame(drawPlayhead);
+      const delta = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
+      s.setScroll(
+        clampScroll(
+          s.scrollX + delta / s.zoomLevel,
+          s.song.duration,
+          viewWidth,
+          s.zoomLevel,
+        ),
+      );
     };
 
-    drawPlayhead();
+    root.addEventListener("wheel", handleWheel, { passive: false });
+    return () => root.removeEventListener("wheel", handleWheel);
+  }, []);
 
-    return () => {
-      if (animationFrameId) {
-        cancelAnimationFrame(animationFrameId);
-      }
-    };
-  }, [currentTime, scrollX, zoomLevel, dimensions]);
+  useEffect(() => {
+    const stopDeleting = () => setIsDeleting(false);
+    window.addEventListener("mouseup", stopDeleting);
+    return () => window.removeEventListener("mouseup", stopDeleting);
+  }, []);
 
-  const getTimeAndLaneFromEvent = useCallback(
-    (e: React.MouseEvent) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return null;
+  // 再描画前に連続でイベントが来ても古いノーツ配列を参照しないようストアから直接読む
+  const findNoteAt = (x: number, y: number, padding: number) => {
+    const { notes } = useEditorStore.getState().song;
+    for (let i = 0; i < notes.length; i++) {
+      const note = notes[i];
+      const noteX = (note.time - scrollX) * zoomLevel;
+      const noteY = note.lane * laneHeight + laneHeight / 2;
+      if (Math.hypot(x - noteX, y - noteY) <= noteRadius + padding) return i;
+    }
+    return null;
+  };
 
-      const rect = canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
+  const hitTest = (e: React.MouseEvent): Hover => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const lane = Math.max(
+      0,
+      Math.min(LANE_COUNT - 1, Math.floor(y / laneHeight)),
+    );
+    const time = quantizeTime(x / zoomLevel + scrollX, song.bpm, quantize);
+    return { x, y, time, lane, noteIndex: findNoteAt(x, y, 3) };
+  };
 
-      const time = x / zoomLevel + scrollX;
-      const lane = Math.floor((y / canvas.height) * 8);
+  const deleteUnderBrush = (h: Hover) => {
+    const index = findNoteAt(h.x, h.y, noteRadius);
+    if (index !== null) deleteNote(index);
+  };
 
-      return { time, lane, x, y };
-    },
-    [zoomLevel, scrollX],
-  );
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if (!hasSong) return;
+    const h = hitTest(e);
 
-  const findNoteAtPosition = useCallback(
-    (x: number, y: number, cursorRadius = 12): number | null => {
-      const canvas = canvasRef.current;
-      if (!canvas) return null;
+    if (e.button === 2) {
+      setIsDeleting(true);
+      deleteUnderBrush(h);
+      return;
+    }
+    if (e.button !== 0) return;
 
-      const laneHeight = canvas.height / 8;
-      const noteRadius = 12; // ノーツの半径
-
-      for (let i = 0; i < song.notes.length; i++) {
-        const note = song.notes[i];
-        const noteX = (note.time - scrollX) * zoomLevel;
-        const noteY = note.lane * laneHeight + laneHeight / 2;
-
-        // 円同士の衝突判定：中心間の距離が半径の合計より小さい場合、重なっている
-        const distance = Math.sqrt((x - noteX) ** 2 + (y - noteY) ** 2);
-        if (distance <= cursorRadius + noteRadius) {
-          return i;
-        }
-      }
-
-      return null;
-    },
-    [song.notes, zoomLevel, scrollX],
-  );
-
-  const handleClick = (e: React.MouseEvent) => {
-    if (e.button !== 0) return; // 左クリックのみ
-
-    const pos = getTimeAndLaneFromEvent(e);
-    if (!pos) return;
-
-    // ノーツをクリックした場合
-    const noteIndex = findNoteAtPosition(pos.x, pos.y);
-    if (noteIndex !== null) {
-      onNoteClick(noteIndex);
+    if (h.noteIndex !== null) {
+      setSelectedNoteIndex(
+        h.noteIndex === selectedNoteIndex ? null : h.noteIndex,
+      );
       return;
     }
 
-    // 新規ノーツ配置
-    const quantizedTime = quantizeTime(pos.time, song.bpm, quantize);
-    if (quantizedTime >= 0 && quantizedTime <= song.duration) {
-      // 同じ位置に既にノーツがあるか確認
-      const existingNote = song.notes.find(
-        (note) =>
-          Math.abs(note.time - quantizedTime) < 0.001 && note.lane === pos.lane,
+    if (h.time < 0 || h.time > song.duration) return;
+    const exists = useEditorStore
+      .getState()
+      .song.notes.some(
+        (note) => Math.abs(note.time - h.time) < 0.001 && note.lane === h.lane,
       );
-
-      if (!existingNote) {
-        addNote(quantizedTime, pos.lane, currentCount);
-      }
-    }
-  };
-
-  const handleContextMenu = (e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsDeleting(true);
-
-    const pos = getTimeAndLaneFromEvent(e);
-    if (!pos) return;
-
-    const noteIndex = findNoteAtPosition(pos.x, pos.y);
-    if (noteIndex !== null) {
-      deleteNote(noteIndex);
-    }
+    if (!exists) addNote(h.time, h.lane, currentCount);
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
-    const pos = getTimeAndLaneFromEvent(e);
-    if (pos) {
-      setCursorPos({ x: pos.x, y: pos.y });
-    }
-
-    if (!isDeleting) return;
-
-    if (!pos) return;
-
-    const noteIndex = findNoteAtPosition(pos.x, pos.y);
-    if (noteIndex !== null) {
-      deleteNote(noteIndex);
-    }
+    if (!hasSong) return;
+    const h = hitTest(e);
+    setHover(h);
+    if (isDeleting) deleteUnderBrush(h);
   };
 
-  const handleMouseUp = () => {
-    setIsDeleting(false);
-  };
-
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-
-    // 横スクロール
-    const delta = e.deltaY * 0.01;
-    const newScrollX = Math.max(
-      0,
-      Math.min(scrollX + delta, song.duration - dimensions.width / zoomLevel),
-    );
-    setScroll(newScrollX);
-  };
-
-  useEffect(() => {
-    const handleGlobalMouseUp = () => {
-      setIsDeleting(false);
-      setIsDragging(false);
-    };
-
-    window.addEventListener("mouseup", handleGlobalMouseUp);
-    return () => window.removeEventListener("mouseup", handleGlobalMouseUp);
-  }, []);
-
-  // カスタムカーソル描画（削除モード時）
-  useEffect(() => {
-    const canvas = cursorCanvasRef.current;
-    if (!canvas) return;
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    // Clear
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    // 削除モード時のみカーソルを描画
-    if (isDeleting) {
-      ctx.strokeStyle = "#FF0000";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(cursorPos.x, cursorPos.y, 12, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-  }, [isDeleting, cursorPos]);
+  const cursor = isDeleting
+    ? "none"
+    : hover?.noteIndex !== null && hover?.noteIndex !== undefined
+      ? "pointer"
+      : "crosshair";
 
   return (
     <div
-      ref={containerRef}
-      className="flex-1 overflow-hidden relative bg-gray-900"
-      onWheel={handleWheel}
+      ref={rootRef}
+      className="flex flex-col flex-1 min-w-0 min-h-0 bg-zinc-950"
     >
-      {/* 背景Canvas（グリッド + ノーツ） */}
-      <canvas
-        ref={canvasRef}
-        width={dimensions.width}
-        height={dimensions.height}
-        className="absolute inset-0 cursor-crosshair"
-        style={{ cursor: isDeleting ? "none" : "crosshair" }}
-        onClick={handleClick}
-        onContextMenu={handleContextMenu}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-      />
-      {/* 再生ヘッドCanvas（軽量レイヤー） */}
-      <canvas
-        ref={playheadCanvasRef}
-        width={dimensions.width}
-        height={dimensions.height}
-        className="absolute inset-0 pointer-events-none"
-      />
-      {/* カスタムカーソルCanvas（削除モード時） */}
-      <canvas
-        ref={cursorCanvasRef}
-        width={dimensions.width}
-        height={dimensions.height}
-        className="absolute inset-0 pointer-events-none"
-      />
+      {/* ルーラー */}
+      <div className="flex shrink-0 border-b border-zinc-800 bg-zinc-900/60">
+        <div
+          className="shrink-0 border-r border-zinc-800 text-[10px] text-zinc-500 flex items-center justify-center"
+          style={{ width: LANE_GUTTER_WIDTH }}
+        >
+          小節
+        </div>
+        <MeasureRuler width={width} />
+      </div>
+
+      <div className="flex flex-1 min-h-0">
+        {/* レーン見出し */}
+        <div
+          className="shrink-0 flex flex-col border-r border-zinc-800 bg-zinc-900/60"
+          style={{ width: LANE_GUTTER_WIDTH }}
+        >
+          {LANE_LABELS.map((label, lane) => (
+            <div
+              key={label.clock}
+              className={`flex-1 flex items-center gap-2 pl-2 border-b border-zinc-800/60 last:border-b-0 transition-colors ${
+                hover?.lane === lane ? "bg-zinc-800/60" : ""
+              }`}
+            >
+              <span
+                className="w-1 self-stretch my-1.5 rounded-full"
+                style={{ backgroundColor: LANE_COLORS[lane] }}
+              />
+              <div className="leading-tight">
+                <div className="text-xs font-mono">
+                  <span className="text-zinc-100 font-semibold">{lane}</span>
+                  <span className="ml-1 text-zinc-400">{label.arrow}</span>
+                </div>
+                <div className="text-[10px] text-zinc-500">{label.clock}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* ノーツ編集エリア */}
+        <div
+          ref={containerRef}
+          role="application"
+          aria-label="ノーツ編集タイムライン"
+          className="relative flex-1 min-w-0 select-none"
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseLeave={() => setHover(null)}
+          onContextMenu={(e) => e.preventDefault()}
+          style={{ cursor: hasSong ? cursor : "default" }}
+        >
+          <canvas
+            ref={gridCanvasRef}
+            style={{ width, height }}
+            className="absolute inset-0"
+          />
+          <canvas
+            ref={overlayCanvasRef}
+            style={{ width, height }}
+            className="absolute inset-0 pointer-events-none"
+          />
+
+          {!hasSong && <EmptyState />}
+
+          {hasSong && !audioUrl && (
+            <div className="absolute top-2 left-1/2 -translate-x-1/2 flex items-center gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 backdrop-blur px-3 py-1.5 text-xs text-amber-200">
+              音楽が未読み込みのため再生できません
+              <FilePickButton kind="audio" size="sm" variant="secondary">
+                音楽を読み込む
+              </FilePickButton>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 俯瞰バー */}
+      <div className="flex shrink-0 border-t border-zinc-800 bg-zinc-900/60 py-1">
+        <div
+          className="shrink-0 text-[10px] text-zinc-500 flex items-center justify-center"
+          style={{ width: LANE_GUTTER_WIDTH }}
+        >
+          全体
+        </div>
+        <OverviewBar width={width} />
+      </div>
     </div>
   );
 };

@@ -1,7 +1,14 @@
 import { create } from "zustand";
+import { ZOOM_LEVELS } from "@/constants/lanes";
 import type { SongData } from "@/types/song";
 
 export type QuantizeValue = 4 | 8 | 16 | 32 | "4T" | "8T" | "16T" | "32T";
+
+export interface Notice {
+  id: number;
+  kind: "success" | "error";
+  text: string;
+}
 
 interface EditorState {
   // Song
@@ -9,30 +16,34 @@ interface EditorState {
 
   // Audio
   audioUrl: string | null;
+  audioFileName: string | null;
   audioElement: HTMLAudioElement | null;
   isPlaying: boolean;
   currentTime: number;
   volume: number; // 0.0 - 1.0
 
   // Timeline
-  zoomLevel: number; // ピクセル/秒 (50, 100, 200, 400)
+  zoomLevel: number; // ピクセル/秒
   scrollX: number; // 横スクロール位置（秒）
-  quantize: QuantizeValue; // 1/4, 1/8, 1/16, 1/32拍
+  quantize: QuantizeValue;
 
   // Editor
   selectedNoteIndex: number | null;
-  currentLane: number; // 0-7
   currentCount: number; // 1-5
+
+  notice: Notice | null;
 
   // Actions
   setSong: (song: SongData) => void;
   importSong: (song: SongData) => void;
-  setAudio: (url: string, element: HTMLAudioElement) => void;
+  setAudio: (url: string, element: HTMLAudioElement, fileName: string) => void;
   play: () => void;
   pause: () => void;
+  togglePlay: () => void;
   seek: (time: number) => void;
   setVolume: (volume: number) => void;
   setZoom: (level: number) => void;
+  stepZoom: (direction: 1 | -1) => void;
   setScroll: (x: number) => void;
   addNote: (time: number, lane: number, count: number) => void;
   deleteNote: (index: number) => void;
@@ -40,7 +51,6 @@ interface EditorState {
   setQuantize: (q: QuantizeValue) => void;
   setCurrentTime: (time: number) => void;
   setSelectedNoteIndex: (index: number | null) => void;
-  setCurrentLane: (lane: number) => void;
   setCurrentCount: (count: number) => void;
   updateSongInfo: (
     info: Partial<
@@ -50,6 +60,8 @@ interface EditorState {
       >
     >,
   ) => void;
+  notify: (kind: Notice["kind"], text: string) => void;
+  clearNotice: () => void;
 }
 
 export const useEditorStore = create<EditorState>((set, get) => ({
@@ -65,6 +77,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   audioUrl: null,
+  audioFileName: null,
   audioElement: null,
   isPlaying: false,
   currentTime: 0,
@@ -75,8 +88,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   quantize: 16,
 
   selectedNoteIndex: null,
-  currentLane: 0,
   currentCount: 1,
+
+  notice: null,
 
   // Actions
   setSong: (song) => set({ song }),
@@ -95,12 +109,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     });
   },
 
-  setAudio: (url, element) => {
-    const { volume } = get();
+  setAudio: (url, element, fileName) => {
+    const { volume, audioElement: prev, audioUrl: prevUrl } = get();
+    if (prev) prev.pause();
+    if (prevUrl) URL.revokeObjectURL(prevUrl);
     element.volume = volume;
     set({
       audioUrl: url,
+      audioFileName: fileName,
       audioElement: element,
+      isPlaying: false,
+      currentTime: 0,
+      scrollX: 0,
       song: { ...get().song, duration: element.duration },
     });
   },
@@ -119,6 +139,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       audioElement.pause();
       set({ isPlaying: false });
     }
+  },
+
+  togglePlay: () => {
+    if (get().isPlaying) get().pause();
+    else get().play();
   },
 
   seek: (time) => {
@@ -143,6 +168,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   setZoom: (level) => set({ zoomLevel: level }),
 
+  stepZoom: (direction) => {
+    const { zoomLevel } = get();
+    const levels: readonly number[] = ZOOM_LEVELS;
+    const next = levels[levels.indexOf(zoomLevel) + direction];
+    if (next !== undefined) set({ zoomLevel: next });
+  },
+
   setScroll: (x) => set({ scrollX: x }),
 
   addNote: (time, lane, count) => {
@@ -153,6 +185,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ...song,
         notes: [...song.notes, newNote].sort((a, b) => a.time - b.time),
       },
+      selectedNoteIndex: null,
     });
   },
 
@@ -185,12 +218,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   setSelectedNoteIndex: (index) => set({ selectedNoteIndex: index }),
 
-  setCurrentLane: (lane) => set({ currentLane: lane }),
-
   setCurrentCount: (count) => set({ currentCount: count }),
 
   updateSongInfo: (info) => {
     const { song } = get();
     set({ song: { ...song, ...info } });
   },
+
+  notify: (kind, text) => set({ notice: { id: Date.now(), kind, text } }),
+
+  clearNotice: () => set({ notice: null }),
 }));

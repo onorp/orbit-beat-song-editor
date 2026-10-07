@@ -1,113 +1,148 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useEditorStore } from "@/store/editorStore";
-import { exportSongJson } from "@/lib/exportJson";
-import { MeasureRuler } from "@/components/Timeline/MeasureRuler";
-import { Timeline } from "@/components/Timeline/Timeline";
-import { Controls } from "@/components/Controls";
-import { NoteModal } from "@/components/NoteModal";
+import { useEffect, useState } from "react";
+import { Header } from "@/components/Header";
 import { PropertiesPanel } from "@/components/PropertiesPanel";
+import { StatusBar } from "@/components/StatusBar";
+import { Timeline } from "@/components/Timeline/Timeline";
+import { Toast } from "@/components/Toast";
+import { Toolbar } from "@/components/Toolbar";
+import { BEATS_PER_MEASURE, MAX_COUNT } from "@/constants/lanes";
+import { useAudioSync } from "@/hooks/useAudioSync";
+import { loadDroppedFile } from "@/lib/fileLoaders";
+import { useEditorStore } from "@/store/editorStore";
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "range",
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "file",
+  "color",
+]);
+
+const isTypingTarget = (target: EventTarget | null) => {
+  const el = target as HTMLElement | null;
+  if (el instanceof HTMLInputElement) return !NON_TEXT_INPUT_TYPES.has(el.type);
+  return (
+    el?.tagName === "TEXTAREA" ||
+    el?.tagName === "SELECT" ||
+    el?.isContentEditable
+  );
+};
 
 export default function Home() {
-  const { song, play, pause, isPlaying, setCurrentCount } = useEditorStore();
-  const [selectedNoteForEdit, setSelectedNoteForEdit] = useState<number | null>(
-    null,
-  );
+  const [isDragOver, setIsDragOver] = useState(false);
 
-  // キーボードショートカット
+  useAudioSync();
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // モーダルが開いている時は何もしない
-      if (selectedNoteForEdit !== null) return;
+      if (isTypingTarget(e.target)) return;
+      const s = useEditorStore.getState();
 
-      // Input, Textarea, Select にフォーカスがある場合は何もしない
-      const target = e.target as HTMLElement;
-      if (
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT"
-      ) {
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (e.repeat) return;
+        // フォーカス中のボタン等が keyup でクリックされ、二重に切り替わるのを防ぐ
+        if (e.target instanceof HTMLElement && e.target !== document.body) {
+          e.target.blur();
+        }
+        s.togglePlay();
         return;
       }
 
-      // Space: 再生/一時停止
-      if (e.code === "Space") {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
-        if (isPlaying) {
-          pause();
-        } else {
-          play();
+        const step = (60 / s.song.bpm) * (e.shiftKey ? BEATS_PER_MEASURE : 1);
+        const base = Math.round(s.currentTime / step) * step;
+        s.seek(base + (e.key === "ArrowRight" ? step : -step));
+        return;
+      }
+
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (s.selectedNoteIndex !== null) {
+          e.preventDefault();
+          s.deleteNote(s.selectedNoteIndex);
         }
         return;
       }
 
-      // 1-5キー: Countを変更
-      const num = Number.parseInt(e.key);
-      if (num >= 1 && num <= 5) {
+      if (e.key === "Escape") {
+        s.setSelectedNoteIndex(null);
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "+" || e.key === "=") {
+        s.stepZoom(1);
+        return;
+      }
+      if (e.key === "-") {
+        s.stepZoom(-1);
+        return;
+      }
+
+      const num = Number.parseInt(e.key, 10);
+      if (num >= 1 && num <= MAX_COUNT) {
         e.preventDefault();
-        setCurrentCount(num);
+        // ノーツ選択中はそのノーツを、未選択なら次に置くノーツを変更
+        const selected =
+          s.selectedNoteIndex !== null
+            ? s.song.notes[s.selectedNoteIndex]
+            : null;
+        if (selected && s.selectedNoteIndex !== null) {
+          s.updateNote(s.selectedNoteIndex, selected.lane, num);
+        } else {
+          s.setCurrentCount(num);
+        }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isPlaying, play, pause, setCurrentCount, selectedNoteForEdit]);
-
-  const handleNoteClick = (index: number) => {
-    setSelectedNoteForEdit(index);
-  };
-
-  const handleExport = () => {
-    exportSongJson(song);
-  };
+  }, []);
 
   return (
-    <div className="flex flex-col h-screen bg-gray-900 text-white">
-      {/* Header */}
-      <div className="h-14 bg-gray-800 border-b border-gray-700 flex items-center justify-between px-4">
-        <div className="flex items-center gap-4">
-          <h1 className="text-xl font-bold">OrbitBeat ノーツエディタ</h1>
-          <div className="text-sm text-gray-400">
-            {song.title} - {song.artist}
-          </div>
-        </div>
+    // biome-ignore lint/a11y/noStaticElementInteractions: 画面全体をファイルのドロップ先にする
+    <div
+      className="relative flex flex-col h-screen bg-zinc-950 text-zinc-100"
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        setIsDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDragOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragOver(false);
+        const file = e.dataTransfer.files[0];
+        if (file) loadDroppedFile(file);
+      }}
+    >
+      <Header />
+      <Toolbar />
 
-        <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={handleExport}
-            className="px-4 py-2 bg-green-600 hover:bg-green-700 rounded font-medium"
-          >
-            JSONエクスポート
-          </button>
-        </div>
-      </div>
-
-      {/* Main Content Area */}
-      <div className="flex flex-1 overflow-hidden">
-        {/* Left: Timeline Area */}
-        <div className="flex flex-col flex-1">
-          {/* Measure Ruler */}
-          <MeasureRuler />
-
-          {/* Timeline */}
-          <Timeline onNoteClick={handleNoteClick} />
-
-          {/* Controls */}
-          <Controls />
-        </div>
-
-        {/* Right: Properties Panel */}
+      <div className="flex flex-1 min-h-0">
+        <Timeline />
         <PropertiesPanel />
       </div>
 
-      {/* Note Edit Modal */}
-      <NoteModal
-        isOpen={selectedNoteForEdit !== null}
-        onClose={() => setSelectedNoteForEdit(null)}
-        noteIndex={selectedNoteForEdit ?? 0}
-      />
+      <StatusBar />
+      <Toast />
+
+      {isDragOver && (
+        <div className="pointer-events-none absolute inset-2 z-40 grid place-items-center rounded-xl border-2 border-dashed border-cyan-400 bg-cyan-500/10">
+          <div className="rounded-lg bg-zinc-900 px-5 py-3 text-sm">
+            音楽ファイル または 譜面JSON をドロップして読み込み
+          </div>
+        </div>
+      )}
     </div>
   );
 }
